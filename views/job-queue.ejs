@@ -12,6 +12,7 @@
   <script src="/js/group-notify.js"></script>
   <script src="/js/navbar-user.js"></script>
   <script src="/js/mention-picker.js"></script>
+  <script src="/js/mention-advisor.js"></script>
 </head>
 <body>
 
@@ -187,6 +188,7 @@
         <div class="jq-editor" id="fTextBox">
           <textarea id="fMsg" rows="6" placeholder="พิมพ์ข้อความที่ต้องการโพส..." oninput="updateSummary()" aria-describedby="fTagHint"></textarea>
           <div id="fTagHint" class="jq-hint" style="padding:.3rem .9rem">🏷️ อยากแท็กเพจ: พิมพ์ <b>@</b> แล้วเลือกชื่อเพจจากรายการ · ข้อความที่ไม่มี @ จะไม่ถูกแท็ก</div>
+          <div id="fTagAdvice" role="status"></div>
           <div id="fMediaRow" class="jq-media-row">
             <label class="jq-media-add" title="เพิ่มรูปหรือวิดีโอ">
               <i class="fa-solid fa-photo-film"></i><span>รูป / วิดีโอ</span>
@@ -444,6 +446,11 @@
 .jq-link:hover { background:#f0f6ff }
 .jq-link:disabled { opacity:.5; cursor:default }
 .jq-link:focus-visible, .jq-chip:focus-visible, .jq-seg button:focus-visible, .jq-quick button:focus-visible { outline:2px solid #1877f2; outline-offset:2px }
+.mention-advice { padding:.35rem .9rem; font-size:.82rem; line-height:1.7; overflow-wrap:anywhere }
+.mention-advice.ok { color:#2b7a34 }
+.mention-advice.self, .mention-advice.glued { color:#9a5b00 }
+.mention-advice.unknown { color:#c92a2a }
+.mention-advice button { border:1px solid #1877f2; background:#fff; color:#1877f2; border-radius:999px; padding:.1rem .6rem; font:inherit; cursor:pointer; text-align:left }
 .jq-hint { font-size:.76rem; color:var(--text-secondary); margin-top:.4rem }
 .jq-chips { display:flex; flex-wrap:wrap; gap:.45rem }
 .jq-chip { border:1.5px solid var(--border-color); background:#fff; color:var(--text-primary); border-radius:999px; padding:.36rem .85rem .36rem .4rem; font-size:.82rem; font-family:inherit; cursor:pointer; display:inline-flex; align-items:center; gap:.4rem; max-width:100%; text-align:left; transition:background .12s,border-color .12s }
@@ -1033,6 +1040,8 @@ function updateSummary() {
       : 'โพสทันทีตามลำดับคิว',
   ].filter(Boolean);
   el.innerHTML = parts.join(' · ');
+  // After this script has finished loading: the advice is set up further down.
+  setTimeout(() => _refreshTagAdvice(), 0);
 }
 
 /* ── Global select/deselect ── */
@@ -1374,7 +1383,9 @@ async function saveAsTemplate() {
 let _poster = null;
 // "@" in the message lists the Pages the posting account has on Facebook;
 // the Agent turns "@ชื่อเพจ" into a real tag while typing the post.
-attachMentionPicker(document.getElementById('fMsg'), () => [_poster && _poster.identity, ...((_poster && _poster.pages) || [])]);
+const _mentionNames = () => [_poster && _poster.identity, ...((_poster && _poster.pages) || [])];
+attachMentionPicker(document.getElementById('fMsg'), _mentionNames);
+const _refreshTagAdvice = attachMentionAdvisor(document.getElementById('fMsg'), document.getElementById('fTagAdvice'), _mentionNames, () => document.getElementById('fPage')?.value || '');
 
 /* ── Draft autosave — SmartBoss can reload this frame when its window regains
    focus; keep the message/link so the user doesn't lose what they typed. ── */
@@ -1420,6 +1431,7 @@ function renderPosterStatus(d) {
     _statusFails = 0;
     _poster = d.poster;
     fillPageOptions();
+    _refreshTagAdvice();
   }
   if (d && d.ok) { _lastStatusAt = Date.now(); applyJobStatuses(d.jobs || []); }
   if (!banner) return;
@@ -1629,9 +1641,12 @@ async function submitJob() {
     ? `โพสเวลา ${new Date(schedIso).toLocaleString('th-TH',{timeZone:'Asia/Bangkok',dateStyle:'medium',timeStyle:'short'})}`
     : 'โพสทันทีตามลำดับคิว';
   const escHtml = s => String(s).replace(/[&<>"]/g, c => ({ '&':'&amp;', '<':'&lt;', '>':'&gt;', '"':'&quot;' }[c]));
+  const tags = _postMode !== 'share' && _mentionNames().some(Boolean)
+    ? analyzeMentions(document.getElementById('fMsg').value, _mentionNames(), postAsPage) : [];
+  const tagHtml = tags.map(m => `<br><small>${escHtml(MENTION_ADVICE[m.kind](m))}</small>`).join('');
   const ok = await Swal.fire({
-    icon:'question', title:'ยืนยันสร้างงานโพส?',
-    html:`ในนาม <b>${escHtml(postAsPage)}</b><br>แบบ <b>${{ text:'ข้อความ', link:'ข้อความ + ลิงก์', share:'แชร์ลิงก์' }[_postMode]}</b> · ${sel.length} กลุ่ม${(_postMode === 'text' && _media.length) ? ' · ' + _media.length + ' ไฟล์' : ''} · เว้น ${delay} วินาที<br>${whenText}`,
+    icon: tags.some(m => m.kind !== 'ok') ? 'warning' : 'question', title:'ยืนยันสร้างงานโพส?',
+    html:`ในนาม <b>${escHtml(postAsPage)}</b><br>แบบ <b>${{ text:'ข้อความ', link:'ข้อความ + ลิงก์', share:'แชร์ลิงก์' }[_postMode]}</b> · ${sel.length} กลุ่ม${(_postMode === 'text' && _media.length) ? ' · ' + _media.length + ' ไฟล์' : ''} · เว้น ${delay} วินาที<br>${whenText}${tagHtml}`,
     showCancelButton:true, confirmButtonText:'สร้างงาน', cancelButtonText:'ยกเลิก', confirmButtonColor:'#1877f2',
   });
   if (!ok.isConfirmed) return;
