@@ -516,7 +516,7 @@ async function _menuTexts(page) {
 
 // Printed at the start of every profile switch, so a pasted log shows which
 // revision of this file the posting machine is really running.
-const BOT_REV = '2.1.15';
+const BOT_REV = '2.1.17';
 
 // ── Open a page and switch to Page identity on it ────────────────
 // Returns { page, pageId } — pageId is used to navigate group as the Page
@@ -950,33 +950,54 @@ async function _pasteText(page, text) {
 // never does, the name stays as plain text and the post still goes out.
 async function _typeWithMentions(page, text, mentionNames, log, delay = 30) {
     log?.('   📋 วางข้อความแบบใหม่ (กันแท็กมั่ว)');
-    const names = [...new Set((mentionNames || []).filter(Boolean))].sort((a, b) => b.length - a.length);
-    if (!names.length || !text.includes('@')) return _pasteText(page, text);
-    let rest = text;
-    while (rest) {
-        let at = -1, name = null;
-        for (const n of names) {
-            const i = rest.indexOf('@' + n);
-            if (i !== -1 && (at === -1 || i < at)) { at = i; name = n; }
+    const segs = _mentionSegments(text, mentionNames);
+    for (;;) {
+        let failed = null;
+        for (const seg of segs) {
+            if (!seg.mention) await _pasteText(page, seg.text);
+            else if (!(await _typeMention(page, seg.text, log, delay))) { failed = seg; break; }
         }
-        if (at === -1) { await _pasteText(page, rest); break; }
-        if (at > 0) await _pasteText(page, rest.slice(0, at));
-        if (!(await _typeMention(page, name, log, delay))) {
-            // Start over with this name as plain text: paste replaces the whole
-            // box, so no half-typed "@name" has to be deleted key by key.
-            await page.keyboard.press('Control+a');
-            await page.waitForTimeout(400);
-            return _typeWithMentions(page, text.split('@' + name).join(name), names.filter(n => n !== name), log, delay);
-        }
-        rest = rest.slice(at + 1 + name.length);
+        if (!failed) return;
+        // Start over with that name as plain text: paste replaces the whole
+        // box, so no half-typed "@name" has to be deleted key by key.
+        for (const seg of segs) if (seg.text === failed.text) seg.mention = false;
+        await page.keyboard.press('Control+a');
+        await page.waitForTimeout(400);
     }
+}
+
+// Splits text at each "@name" of a known Page (longest name first). An "@" in
+// the middle of an e-mail or link is not a tag.
+function _mentionSegments(text, mentionNames) {
+    const names = [...new Set((mentionNames || []).filter(Boolean))].sort((a, b) => b.length - a.length);
+    const out = [];
+    let plain = '';
+    for (let i = 0; i < text.length;) {
+        const name = text[i] === '@' && !/[A-Za-z0-9._\/-]/.test(text[i - 1] || '') && names.find(n => text.startsWith(n, i + 1));
+        if (!name) { plain += text[i++]; continue; }
+        if (plain) out.push({ text: plain });
+        out.push({ text: name, mention: true });
+        plain = '';
+        i += 1 + name.length;
+    }
+    if (plain) out.push({ text: plain });
+    return out;
 }
 
 async function _typeMention(page, name, log, delay) {
     await page.keyboard.type('@', { delay });
     for (const word of name.split(/(?<=\s)/)) {
         await page.keyboard.type(word, { delay });
-        if (await _pickMentionOption(page, name)) { log?.(`🏷️ แท็ก @${name} แล้ว`); return true; }
+        if (await _pickMentionOption(page, name)) {
+            // The list can move under the click: what landed must be this name.
+            const box = await _boxText(page);
+            if (box !== null && !_normText(box).endsWith(_normText(name))) {
+                log?.(`⚠️ Facebook เลือกเพจอื่นแทน @${name} — เอาออก ใส่เป็นข้อความแทน`);
+                return false;
+            }
+            log?.(`🏷️ แท็ก @${name} แล้ว`);
+            return true;
+        }
     }
     log?.(`⚠️ แท็ก @${name} ไม่ได้ (Facebook ไม่แสดงเพจนี้ในรายการ) — ใส่เป็นข้อความแทน`);
     return false;
@@ -1311,21 +1332,28 @@ async function postToGroup(accountId, groupId, groupName, message, postAsPage, o
     } catch(e) { return { ok: false, error: e.message }; }
 }
 
-// True when the create-post box clearly does not hold `want`: it is empty, its
-// start or a good part is missing, or it has extra text (an unasked-for tag). Compared on letters and digits only, so
-// emoji, spacing and line breaks — which Facebook renders its own way — and a
-// name turned into a tag do not count as a difference. If the box cannot be
-// found at all this says false: not being able to check must not stop posting.
-async function _textWrong(page, want, linkUrl = null) {
-    const w = _normText(want);
-    if (!w) return false;
-    const raw = await page.evaluate(() => {
+// Text of the create-post box, or null when there is none to read.
+function _boxText(page) {
+    return page.evaluate(() => {
         const boxes = [...document.querySelectorAll('[role="dialog"] [contenteditable="true"]')];
         if (!boxes.length) return null;
         return boxes.map(b => b.innerText || '').sort((a, b) => b.length - a.length)[0];
     }).catch(() => null);
+}
+
+// True when the create-post box clearly does not hold `want`: it is empty, its
+// start or a good part is missing, or it has extra text (an unasked-for tag).
+// Compared on letters and digits only, so emoji, spacing and line breaks — which Facebook renders its own way — and a
+// name turned into a tag do not count as a difference. If the box cannot be
+// found at all this says false: not being able to check must not stop posting.
+async function _textWrong(page, want, linkUrl = null) {
+    // Emoji that hold a digit or letter (1️⃣ ℹ️ ™️) may be drawn as pictures.
+    const norm = t => _normText(String(t || '').replace(/[0-9#*]️?⃣/g, '').replace(/\p{Extended_Pictographic}/gu, ''));
+    const w = norm(want);
+    if (!w) return false;
+    const raw = await _boxText(page);
     if (raw === null) return false;
-    let got = _normText(raw);
+    let got = norm(raw);
     // The link may sit after the text; only what is beyond it counts as extra.
     const link = linkUrl ? _normText(linkUrl) : '';
     if (link && got.endsWith(link) && got.length - link.length >= w.length) got = got.slice(0, -link.length);
