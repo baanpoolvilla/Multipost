@@ -185,7 +185,8 @@
         </div>
 
         <div class="jq-editor" id="fTextBox">
-          <textarea id="fMsg" rows="6" placeholder="พิมพ์ข้อความที่ต้องการโพส..." oninput="updateSummary()"></textarea>
+          <textarea id="fMsg" rows="6" placeholder="พิมพ์ข้อความที่ต้องการโพส..." oninput="updateSummary()" aria-describedby="fTagHint"></textarea>
+          <div id="fTagHint" class="jq-hint" style="padding:.3rem .9rem">🏷️ อยากแท็กเพจ: พิมพ์ <b>@</b> แล้วเลือกชื่อเพจจากรายการ · ข้อความที่ไม่มี @ จะไม่ถูกแท็ก</div>
           <div id="fMediaRow" class="jq-media-row">
             <label class="jq-media-add" title="เพิ่มรูปหรือวิดีโอ">
               <i class="fa-solid fa-photo-film"></i><span>รูป / วิดีโอ</span>

@@ -928,13 +928,30 @@ function isClosedError(msg) { return /Target page, context or browser has been c
 // sharedPage: if provided, use this already-switched page (don't open a new one, don't close it)
 // pageId: if provided, append ?profile_id=PAGE_ID to group URL to force Page context
 // images: array of absolute file paths to attach as photos
+// Text goes in by paste, never by typing: a typed line break is the Enter key,
+// and Enter accepts whatever Facebook's mention list is suggesting. That list
+// opens on plain words too, so "…Pool Villa⏎" became a tag of another Page.
+async function _pasteText(page, text) {
+    if (!text) return;
+    await page.evaluate((t) => {
+        const focused = document.activeElement?.closest?.('[contenteditable="true"]');
+        const el = focused || document.querySelector('[role="dialog"] [contenteditable="true"]');
+        if (!el) return;
+        const dt = new DataTransfer();
+        dt.setData('text/plain', t);
+        el.dispatchEvent(new ClipboardEvent('paste', { clipboardData: dt, bubbles: true, cancelable: true }));
+    }, String(text).replace(/\r\n?/g, '\n'));
+    await page.waitForTimeout(400);
+}
+
 // "@ชื่อเพจ" in a message → a real tag. Typing the text in one go leaves the
 // name as plain text, so for each known name type "@" and the name word by
 // word until Facebook's mention list offers that Page, then click it. If it
 // never does, the name stays as plain text and the post still goes out.
 async function _typeWithMentions(page, text, mentionNames, log, delay = 30) {
+    log?.('   📋 วางข้อความแบบใหม่ (กันแท็กมั่ว)');
     const names = [...new Set((mentionNames || []).filter(Boolean))].sort((a, b) => b.length - a.length);
-    if (!names.length || !text.includes('@')) return page.keyboard.type(text, { delay });
+    if (!names.length || !text.includes('@')) return _pasteText(page, text);
     let rest = text;
     while (rest) {
         let at = -1, name = null;
@@ -942,9 +959,15 @@ async function _typeWithMentions(page, text, mentionNames, log, delay = 30) {
             const i = rest.indexOf('@' + n);
             if (i !== -1 && (at === -1 || i < at)) { at = i; name = n; }
         }
-        if (at === -1) { await page.keyboard.type(rest, { delay }); break; }
-        if (at > 0) await page.keyboard.type(rest.slice(0, at), { delay });
-        await _typeMention(page, name, log, delay);
+        if (at === -1) { await _pasteText(page, rest); break; }
+        if (at > 0) await _pasteText(page, rest.slice(0, at));
+        if (!(await _typeMention(page, name, log, delay))) {
+            // Start over with this name as plain text: paste replaces the whole
+            // box, so no half-typed "@name" has to be deleted key by key.
+            await page.keyboard.press('Control+a');
+            await page.waitForTimeout(400);
+            return _typeWithMentions(page, text.split('@' + name).join(name), names.filter(n => n !== name), log, delay);
+        }
         rest = rest.slice(at + 1 + name.length);
     }
 }
@@ -956,24 +979,12 @@ async function _typeMention(page, name, log, delay) {
         if (await _pickMentionOption(page, name)) { log?.(`🏷️ แท็ก @${name} แล้ว`); return true; }
     }
     log?.(`⚠️ แท็ก @${name} ไม่ได้ (Facebook ไม่แสดงเพจนี้ในรายการ) — ใส่เป็นข้อความแทน`);
-    // A list left open would take the next Enter in the text as "pick this".
-    const open = await page.$('[role="listbox"] [role="option"]').catch(() => null);
-    if (open) await page.keyboard.press('Escape').catch(() => {});
-    // Plain name, not "@name": step back over the name (the caret moves by
-    // grapheme, so Thai vowels/tone marks count with their letter), delete
-    // the "@", return to the end — the text is typed in order, so that is
-    // where typing continues. A miscount is caught by the text check later.
-    try {
-        const steps = [...new Intl.Segmenter('th', { granularity: 'grapheme' }).segment(name)].length;
-        for (let i = 0; i < steps; i++) await page.keyboard.press('ArrowLeft');
-        await page.keyboard.press('Backspace');
-        await page.keyboard.press('Control+End');
-    } catch {}
     return false;
 }
 
-// Clicks the option in Facebook's open mention list that is this Page — the
-// shortest match, so "Pool Villa" doesn't land on "Pool Villa พัทยา".
+// Clicks the option in Facebook's open mention list that is this Page: one of
+// its lines must be exactly the name, and only one option may match — a similar
+// name or two Pages with the same name are left untagged.
 async function _pickMentionOption(page, name, timeout = 1500) {
     const want = _normText(name);
     const end = Date.now() + timeout;
@@ -982,13 +993,9 @@ async function _pickMentionOption(page, name, timeout = 1500) {
             const norm = s => String(s || '').toLowerCase().replace(/[^\p{L}\p{N}]+/gu, '');
             const opts = [...document.querySelectorAll('[role="listbox"] [role="option"]')].filter(o => o.offsetParent !== null);
             opts.forEach(o => o.removeAttribute('data-mp-mention'));
-            let best = null;
-            for (const o of opts) {
-                const t = norm(o.innerText);
-                if (t.includes(want) && (!best || t.length < norm(best.innerText).length)) best = o;
-            }
-            if (!best) return false;
-            best.setAttribute('data-mp-mention', '1');
+            const hits = opts.filter(o => o.innerText.split('\n').some(line => norm(line) === want));
+            if (hits.length !== 1) return false;
+            hits[0].setAttribute('data-mp-mention', '1');
             return true;
         }, want).catch(() => false);
         if (found) return !!(await page.click('[data-mp-mention="1"]', { timeout: 3000 }).then(() => true).catch(() => false));
@@ -1186,9 +1193,7 @@ async function postToGroup(accountId, groupId, groupName, message, postAsPage, o
                 await page.keyboard.press('Control+a');
                 await page.waitForTimeout(400);
                 await _typeWithMentions(page, text, mentionNames, log, 25);
-                await page.keyboard.press('Enter');
-                await page.keyboard.press('Enter');
-                await page.keyboard.type(url, { delay: 15 });
+                await _pasteText(page, '\n\n' + url);
                 linkInText = true;
             } else {
                 linkInText = true; // no card and no text: the URL already typed stays as the post
@@ -1201,8 +1206,7 @@ async function postToGroup(accountId, groupId, groupName, message, postAsPage, o
                 if (!(await linkCardShowing())) {
                     log('   ⚠️ การ์ดลิงก์หายไปหลังพิมพ์ข้อความ — ใส่ลิงก์ไว้ท้ายข้อความแทน');
                     await page.keyboard.press('Control+End');
-                    if (text) { await page.keyboard.press('Enter'); await page.keyboard.press('Enter'); }
-                    await page.keyboard.type(url, { delay: 15 });
+                    await _pasteText(page, (text ? '\n\n' : '') + url);
                 }
             }
         } else {
@@ -1216,23 +1220,21 @@ async function postToGroup(accountId, groupId, groupName, message, postAsPage, o
         // missing) — so read the box back, type it once more if it is short,
         // and if it still is not right do not post at all.
         const wantText = message.includes('|||') ? message.slice(0, message.indexOf('|||')).trim() : message;
-        if (await _textIncomplete(page, wantText)) {
-            log('   ⚠️ ข้อความในช่องโพสไม่ครบ — พิมพ์ใหม่อีกครั้ง');
+        if (await _textWrong(page, wantText, linkUrl)) {
+            log('   ⚠️ ข้อความในช่องโพสไม่ตรง — ใส่ใหม่อีกครั้ง');
             await page.keyboard.press('Control+a');
             await page.waitForTimeout(400);
             await _typeWithMentions(page, wantText, mentionNames, log);
             if (linkUrl && !(await linkCardShowing())) {
-                await page.keyboard.press('Enter');
-                await page.keyboard.press('Enter');
-                await page.keyboard.type(linkUrl, { delay: 15 });
+                await _pasteText(page, '\n\n' + linkUrl);
             }
             await page.waitForTimeout(1500);
-            if (await _textIncomplete(page, wantText)) {
-                log('   ⛔ ข้อความในช่องโพสยังไม่ครบ — ไม่กดโพส');
+            if (await _textWrong(page, wantText, linkUrl)) {
+                log('   ⛔ ข้อความในช่องโพสยังไม่ตรง — ไม่กดโพส');
                 await page.screenshot({ path: path.join(_userDataBase, `debug-text-${_fileSafe(groupId)}.png`) }).catch(() => {});
                 await page.keyboard.press('Escape').catch(() => {});
                 if (ownPage) await page.close().catch(() => {});
-                return { ok: false, error: 'ข้อความในช่องโพสไม่ครบตามที่สั่ง — ยกเลิก ไม่ได้โพส (กันโพสข้อความขาด)' };
+                return { ok: false, error: 'ข้อความในช่องโพสไม่ตรงตามที่สั่ง — ยกเลิก ไม่ได้โพส (กันข้อความขาดหรือแท็กเกิน)' };
             }
             log('   ✅ ข้อความครบแล้ว');
         }
@@ -1309,22 +1311,26 @@ async function postToGroup(accountId, groupId, groupName, message, postAsPage, o
     } catch(e) { return { ok: false, error: e.message }; }
 }
 
-// True when the create-post box clearly does not hold `want`: its start is
-// missing, or a good part of it is. Compared on letters and digits only, so
+// True when the create-post box clearly does not hold `want`: it is empty, its
+// start or a good part is missing, or it has extra text (an unasked-for tag). Compared on letters and digits only, so
 // emoji, spacing and line breaks — which Facebook renders its own way — and a
 // name turned into a tag do not count as a difference. If the box cannot be
 // found at all this says false: not being able to check must not stop posting.
-async function _textIncomplete(page, want) {
+async function _textWrong(page, want, linkUrl = null) {
     const w = _normText(want);
-    if (w.length < 20) return false;
+    if (!w) return false;
     const raw = await page.evaluate(() => {
         const boxes = [...document.querySelectorAll('[role="dialog"] [contenteditable="true"]')];
         if (!boxes.length) return null;
         return boxes.map(b => b.innerText || '').sort((a, b) => b.length - a.length)[0];
     }).catch(() => null);
     if (raw === null) return false;
-    const got = _normText(raw);
-    if (got.includes(w)) return false;
+    let got = _normText(raw);
+    // The link may sit after the text; only what is beyond it counts as extra.
+    const link = linkUrl ? _normText(linkUrl) : '';
+    if (link && got.endsWith(link) && got.length - link.length >= w.length) got = got.slice(0, -link.length);
+    if (!got || got.length > w.length) return true;
+    if (got === w || w.length < 20) return got !== w;
     return !(got.includes(w.slice(0, 30)) && got.length >= w.length * 0.9);
 }
 
@@ -1456,4 +1462,4 @@ async function closeAll() {
     for (const id of Object.keys(_contexts)) await closeContext(id);
 }
 
-module.exports = { init, onAuthNeeded, isClosedError, groupUrlFor, loginAccount, postToGroup, deletePostByUrl, getAccountPages, openSwitchedPage, switchBackOnPage, closeContext, closeAll };
+module.exports = { _typeWithMentions, _pasteText, _textWrong, init, onAuthNeeded, isClosedError, groupUrlFor, loginAccount, postToGroup, deletePostByUrl, getAccountPages, openSwitchedPage, switchBackOnPage, closeContext, closeAll };
